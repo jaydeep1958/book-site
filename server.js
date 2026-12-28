@@ -651,11 +651,27 @@ app.delete("/api/orders/:id", requireAuth, (req, res) => {
 });
 
 // Confirm everything currently in the cart — this is the point at which admin can see it.
+// The checkout popup sends the delivery details (pre-filled from the account, editable for a
+// different address). They're saved on the orders only — the account's own address is untouched.
 app.post("/api/orders/checkout", requireAuth, (req, res) => {
   const cartItems = db.cartForUser(req.session.user.id);
   if (!cartItems.length) return res.status(400).json({ error: "Your cart is empty." });
 
-  const checkedOut = db.checkoutCart(req.session.user.id);
+  const { name, address, city, state, pincode } = req.body || {};
+  const delivery = {
+    name: String(name || "").trim(),
+    address: String(address || "").trim(),
+    city: String(city || "").trim(),
+    state,
+    pincode: String(pincode || "").trim(),
+  };
+  if (!delivery.name) return res.status(400).json({ error: "Name is required." });
+  if (!delivery.address) return res.status(400).json({ error: "Address is required." });
+  if (!delivery.city) return res.status(400).json({ error: "City is required." });
+  if (!INDIAN_STATES.includes(delivery.state)) return res.status(400).json({ error: "Please select a valid state." });
+  if (!PINCODE_RE.test(delivery.pincode)) return res.status(400).json({ error: "Enter a valid 6-digit pincode." });
+
+  const checkedOut = db.checkoutCart(req.session.user.id, delivery);
   res.json({ ok: true, orders: checkedOut });
 });
 
@@ -721,6 +737,12 @@ app.post("/api/contact", requireAuth, (req, res) => {
 
   const saved = db.insertContactMessage(req.session.user.id, reason, message.trim());
   res.json({ ok: true, message: saved });
+});
+
+// The logged-in user's own previous messages, with admin's response (if any). Always scoped to
+// the session user, so nobody can read another account's conversation.
+app.get("/api/contact/mine", requireAuth, (req, res) => {
+  res.json(db.contactMessagesForUser(req.session.user.id));
 });
 
 // Testimonials shown on the home page: only messages submitted with reason "Testimonials" that

@@ -929,6 +929,7 @@ function historyItemHTML(order) {
         <span class="status-badge" style="${statusBadgeStyle(order.status)}">${order.status}</span>
       </div>
       <p class="order-meta">Qty ${order.quantity} · Ordered ${formatDate(order.checkedOutAt || order.createdAt)}${setItemsNote(order) ? ` · ${setItemsNote(order)}` : ""}</p>
+      ${order.address ? `<p class="order-meta" style="margin-top: 4px;">Deliver to: ${escapeContactHtml(order.name)}, ${escapeContactHtml(order.address)}</p>` : ""}
       ${order.shippingDetails ? `
         <div class="shipping-info">
           <p><strong>Shipped via</strong> ${order.shippingDetails.company}</p>
@@ -986,21 +987,75 @@ async function initMyOrdersPage() {
     }
   }
 
-  checkoutBtn.addEventListener("click", async () => {
-    checkoutBtn.disabled = true;
+  // Check out opens a popup to confirm where this order is going. It's pre-filled from the
+  // account (fresh from the server, so a profile edit is reflected), and the person can change it
+  // for a different delivery address without touching their saved profile.
+  const modal = document.querySelector("[data-checkout-modal]");
+  const form = modal.querySelector("[data-checkout-form]");
+  const formStatus = form.querySelector(".form-status");
+  const submitBtn = form.querySelector("button[type='submit']");
+
+  function closeModal() {
+    modal.style.display = "none";
+  }
+
+  async function openModal() {
     checkoutStatus.className = "form-status";
+    formStatus.className = "form-status";
+    let account = currentUser || {};
     try {
-      const res = await fetch("/api/orders/checkout", { method: "POST" });
+      const res = await fetch("/api/profile");
+      if (res.ok) account = (await res.json()).user;
+    } catch (e) { /* fall back to the session copy */ }
+    form.elements.name.value = account.name || "";
+    form.elements.address.value = account.address || "";
+    form.elements.city.value = account.city || "";
+    form.elements.state.value = account.state || "";
+    form.elements.pincode.value = account.pincode || "";
+    modal.style.display = "flex";
+    form.elements.name.focus();
+  }
+
+  checkoutBtn.addEventListener("click", openModal);
+  modal.querySelector("[data-checkout-cancel]").addEventListener("click", closeModal);
+  modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && modal.style.display !== "none") closeModal(); });
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    formStatus.className = "form-status";
+    const payload = Object.fromEntries(new FormData(form).entries());
+    for (const k of ["name", "address", "city", "pincode"]) payload[k] = (payload[k] || "").trim();
+
+    if (!payload.name || !payload.address || !payload.city || !payload.state) {
+      formStatus.textContent = "Please fill in name, address, city and state.";
+      formStatus.className = "form-status show err";
+      return;
+    }
+    if (!/^[1-9][0-9]{5}$/.test(payload.pincode)) {
+      formStatus.textContent = "Enter a valid 6-digit pincode.";
+      formStatus.className = "form-status show err";
+      return;
+    }
+
+    submitBtn.disabled = true;
+    try {
+      const res = await fetch("/api/orders/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Could not check out.");
+      closeModal();
       checkoutStatus.textContent = "Order confirmed — the team can now see it.";
       checkoutStatus.className = "form-status show ok";
       loadOrders();
     } catch (err) {
-      checkoutStatus.textContent = err.message;
-      checkoutStatus.className = "form-status show err";
+      formStatus.textContent = err.message;
+      formStatus.className = "form-status show err";
     } finally {
-      checkoutBtn.disabled = false;
+      submitBtn.disabled = false;
     }
   });
 
@@ -2880,10 +2935,62 @@ function initOrderAction() {
   });
 }
 
+// ============ Contact page: previous messages + admin responses ============
+function escapeContactHtml(text) {
+  return String(text == null ? "" : text)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function myContactMessageHTML(m) {
+  const replied = m.status === "Responded" && m.response;
+  const badge = replied
+    ? `<span class="status-badge" style="background: var(--sage);">Replied</span>`
+    : `<span class="status-badge" style="background: var(--gold);">Awaiting reply</span>`;
+  return `
+    <div class="order-card">
+      <div class="order-card-top">
+        <h3>${escapeContactHtml(m.reason)}</h3>
+        ${badge}
+      </div>
+      <p class="order-meta">Sent ${formatDate(m.createdAt)}</p>
+      <p class="contact-msg-text">${escapeContactHtml(m.message)}</p>
+      ${replied ? `
+        <div class="contact-reply">
+          <div class="contact-reply-label">Reply from Veer Gautam${m.respondedAt ? ` · ${formatDate(m.respondedAt)}` : ""}</div>
+          <p class="contact-msg-text" style="margin: 6px 0 0;">${escapeContactHtml(m.response)}</p>
+        </div>` : ""}
+    </div>
+  `;
+}
+
+// Returns a refresh function so the form can reload the list right after a new message is sent.
+function initMyContactMessages() {
+  const section = document.querySelector("[data-my-messages]");
+  const list = document.querySelector("[data-my-messages-list]");
+  if (!section || !list || !currentUser) return async () => {};
+
+  async function load() {
+    try {
+      const res = await fetch("/api/contact/mine");
+      if (!res.ok) throw new Error();
+      const messages = await res.json();
+      list.innerHTML = messages.length
+        ? messages.map(myContactMessageHTML).join("")
+        : `<p class="center-note">You haven't sent us any messages yet.</p>`;
+    } catch (err) {
+      list.innerHTML = `<p class="center-note">Couldn't load your messages right now. Please refresh to try again.</p>`;
+    }
+  }
+  load();
+  return load;
+}
+
 // ============ Contact message form ============
 function initContactForm() {
   const form = document.querySelector("[data-contact-form]");
   if (!form) return;
+  const refreshMyMessages = initMyContactMessages();
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2909,6 +3016,7 @@ function initContactForm() {
       status.textContent = "Thanks — we've got your message and will follow up.";
       status.className = "form-status show ok";
       form.reset();
+      refreshMyMessages();
     } catch (err) {
       status.textContent = err.message;
       status.className = "form-status show err";

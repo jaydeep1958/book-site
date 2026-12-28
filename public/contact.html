@@ -64,6 +64,11 @@
           <button type="submit" class="btn btn-primary"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>Send message</button>
           <p class="form-status"></p>
         </form>
+        <div data-my-messages style="display:none; margin-top: 40px;">
+          <h2 style="font-size: 1.4rem; margin-bottom: 0.3em;">Your previous messages</h2>
+          <p class="form-note" style="margin: 0 0 18px;">Messages you've sent us, and our replies.</p>
+          <div class="order-list" data-my-messages-list><p class="center-note skeleton">Loading your messages…</p></div>
+        </div>
         <div class="form-card login-prompt" data-login-prompt style="display:none;">
           <h3 style="margin-bottom: 0.4em;">Log in to send a message</h3>
           <p style="color: var(--text-muted); margin-bottom: 1.4em;">You'll need an account first — takes under a minute.</p>

@@ -221,6 +221,13 @@ ensureColumns("books", {
 });
 ensureColumns("orders", {
   setItems: "TEXT",
+  // Delivery address chosen at checkout (defaults to the account's address, but can be different).
+  // NULL on orders placed before this existed — those fall back to the account's current address.
+  shipName: "TEXT",
+  shipAddress: "TEXT",
+  shipCity: "TEXT",
+  shipState: "TEXT",
+  shipPincode: "TEXT",
 });
 
 // ---------- helpers ----------
@@ -429,10 +436,13 @@ function syncBookSetSize(bookId) {
 }
 
 // ============ Orders ============
-// name/address/username/mobile/email are never in the orders table itself — every read here
-// joins against users so the caller always gets the account's current contact details.
+// username/mobile/email are never in the orders table itself — every read here joins against
+// users so the caller always gets the account's current contact details. The delivery name/address
+// is the exception: it's captured on the order at checkout (it can differ from the account), and
+// rowToOrder falls back to the account's details for older orders that don't have one.
 const ORDER_SELECT = `
-  SELECT orders.*, users.name AS name, users.address AS address, users.username AS username,
+  SELECT orders.*, users.name AS accountName, users.address AS accountAddress, users.city AS accountCity,
+         users.state AS accountState, users.pincode AS accountPincode, users.username AS username,
          users.mobile AS mobile, users.email AS email
   FROM orders JOIN users ON orders.userId = users.id
 `;
@@ -446,7 +456,12 @@ const orderStmt = {
   deleteById: db.prepare(`DELETE FROM orders WHERE id = ?`),
   cartForUser: db.prepare(`${ORDER_SELECT} WHERE orders.userId = ? AND orders.confirmed = 0`),
   cartForUserRaw: db.prepare(`SELECT * FROM orders WHERE userId = ? AND confirmed = 0`),
-  checkoutOne: db.prepare(`UPDATE orders SET confirmed = 1, status = 'New', checkedOutAt = ? WHERE id = ?`),
+  checkoutOne: db.prepare(`
+    UPDATE orders SET confirmed = 1, status = 'New', checkedOutAt = @now,
+      shipName = @shipName, shipAddress = @shipAddress, shipCity = @shipCity,
+      shipState = @shipState, shipPincode = @shipPincode
+    WHERE id = @id
+  `),
   mineForUser: db.prepare(`${ORDER_SELECT} WHERE orders.userId = ? ORDER BY datetime(orders.createdAt) DESC`),
   allConfirmed: db.prepare(`${ORDER_SELECT} WHERE orders.confirmed = 1 ORDER BY datetime(orders.checkedOutAt) DESC`),
   byIdConfirmed: db.prepare(`${ORDER_SELECT} WHERE orders.id = ? AND orders.confirmed = 1`),
@@ -456,8 +471,22 @@ const orderStmt = {
 
 function rowToOrder(row) {
   if (!row) return null;
-  const { shippingCompany, shippingDate, billNo, confirmed, setItems, ...rest } = row;
+  const {
+    shippingCompany, shippingDate, billNo, confirmed, setItems,
+    shipName, shipAddress, shipCity, shipState, shipPincode,
+    accountName, accountAddress, accountCity, accountState, accountPincode,
+    ...rest
+  } = row;
   const order = { ...rest, confirmed: boolOut(confirmed) };
+  // Where this order is going: the address captured at checkout, else the account's own address.
+  const delivery = shipAddress
+    ? { name: shipName, address: shipAddress, city: shipCity, state: shipState, pincode: shipPincode }
+    : { name: accountName, address: accountAddress, city: accountCity, state: accountState, pincode: accountPincode };
+  order.accountName = accountName;
+  order.delivery = delivery;
+  order.name = delivery.name;
+  order.address = [delivery.address, delivery.city, delivery.state].filter(Boolean).join(", ")
+    + (delivery.pincode ? ` - ${delivery.pincode}` : "");
   if (shippingCompany || shippingDate || billNo) {
     order.shippingDetails = { company: shippingCompany, shippingDate, billNo };
   }
@@ -491,14 +520,18 @@ function cartForUser(userId) {
   return orderStmt.cartForUser.all(userId).map(rowToOrder);
 }
 // Confirms every item currently in the user's cart, atomically (all-or-nothing).
-const checkoutTxn = db.transaction((userId, now) => {
+const checkoutTxn = db.transaction((userId, now, d) => {
   const cart = orderStmt.cartForUserRaw.all(userId);
-  cart.forEach(o => orderStmt.checkoutOne.run(now, o.id));
+  cart.forEach(o => orderStmt.checkoutOne.run({
+    now, id: o.id,
+    shipName: d.name, shipAddress: d.address, shipCity: d.city, shipState: d.state, shipPincode: d.pincode,
+  }));
   return cart.map(o => rowToOrder(orderStmt.byId.get(o.id)));
 });
-function checkoutCart(userId) {
+// `delivery` = { name, address, city, state, pincode } — applied to every item in this checkout.
+function checkoutCart(userId, delivery) {
   const now = new Date().toISOString();
-  return checkoutTxn(userId, now);
+  return checkoutTxn(userId, now, delivery);
 }
 function ordersForUser(userId) {
   return orderStmt.mineForUser.all(userId).map(rowToOrder);
@@ -604,6 +637,11 @@ const contactStmt = {
     ORDER BY datetime(contact_messages.createdAt) DESC
   `),
   byId: db.prepare(`SELECT * FROM contact_messages WHERE id = ?`),
+  byUser: db.prepare(`
+    SELECT id, reason, message, status, response, createdAt, respondedAt
+    FROM contact_messages WHERE userId = ?
+    ORDER BY datetime(createdAt) DESC, id DESC
+  `),
   respond: db.prepare(`UPDATE contact_messages SET status = 'Responded', response = ?, respondedAt = ? WHERE id = ?`),
   setShowOnHome: db.prepare(`UPDATE contact_messages SET showOnHome = ? WHERE id = ?`),
   testimonialsForHome: db.prepare(`
@@ -623,6 +661,10 @@ function insertContactMessage(userId, reason, message) {
 }
 function allContactMessages() {
   return contactStmt.all.all().map(rowToContactMessage);
+}
+// A user's own messages (newest first), including admin's response once there is one.
+function contactMessagesForUser(userId) {
+  return contactStmt.byUser.all(userId);
 }
 function findContactMessage(id) {
   return rowToContactMessage(contactStmt.byId.get(id));
@@ -887,7 +929,7 @@ module.exports = {
   // book feedback
   upsertBookFeedback, feedbackForBook, feedbackByUserForBook,
   // contact messages
-  insertContactMessage, allContactMessages, findContactMessage, respondToContactMessage,
+  insertContactMessage, allContactMessages, contactMessagesForUser, findContactMessage, respondToContactMessage,
   setContactShowOnHome, testimonialsForHome,
   // summaries
   usersSummary, ordersSummary,
